@@ -1,0 +1,6 @@
+{
+  "fields": {
+    "Título": "h1",
+    "Descripción": "meta[name='description']"
+  }
+}
