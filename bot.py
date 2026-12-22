@@ -5,13 +5,19 @@ import os
 import random
 import re
 import time
+import httpx
 from seleniumbase import sb_cdp
 
 TOKEN = os.getenv("DISCORD_TOKEN", "TU_TOKEN_AQUI")
-PROXIES_FILE = "proxies.txt"
 TARGET_URL = "https://nftools.top/tools/nftoken-link/"
 
-# Códigos de país que acepta el dropdown de nftools
+# Fuentes de proxies gratis (se prueban en orden hasta que una responda)
+PROXY_SOURCES = [
+    "https://cdn.jsdelivr.net/gh/proxyscrape/free-proxy-list@main/proxies/all/data.txt",
+    "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/all.txt",
+    "https://raw.githubusercontent.com/stormsia/proxy-list/main/working_proxies.txt",
+]
+
 VALID_REGIONS = {
     "US", "GB", "CA", "AU", "DE", "FR", "ES", "IT", "MX", "AR", "CO", "CL",
     "PE", "BR", "JP", "KR", "IN", "NL", "SE", "NO", "DK", "FI", "PL", "TR",
@@ -22,25 +28,48 @@ intents = discord.Intents.default()
 bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)
 
-# Lock global: un solo navegador a la vez
 pw_lock = asyncio.Lock()
+_proxy_cache: list[str] = []
+_proxy_cache_time = 0.0
 
 
-def load_proxies():
-    """Lee proxies.txt. Formato: user:pass@ip:port o ip:port"""
-    if not os.path.exists(PROXIES_FILE):
-        return []
-    with open(PROXIES_FILE, "r", encoding="utf-8") as f:
-        return [line.strip() for line in f if line.strip() and not line.startswith("#")]
+async def fetch_proxies() -> list[str]:
+    """Descarga lista de proxies gratis desde la primera fuente que responda."""
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True) as c:
+        for url in PROXY_SOURCES:
+            try:
+                r = await c.get(url)
+                if r.status_code != 200:
+                    continue
+                lines = [l.strip() for l in r.text.splitlines()
+                         if l.strip() and not l.startswith("#") and ":" in l]
+                # Normaliza formato: algunos vienen como protocol://ip:port
+                cleaned = []
+                for l in lines:
+                    if "://" in l:
+                        l = l.split("://", 1)[1]
+                    if l.count(":") == 1:
+                        cleaned.append(l)
+                if cleaned:
+                    return cleaned
+            except Exception:
+                continue
+    return []
 
 
-def pick_proxy():
-    proxies = load_proxies()
-    return random.choice(proxies) if proxies else None
+async def pick_proxy() -> str | None:
+    """Devuelve un proxy aleatorio, refrescando la lista cada 4 minutos."""
+    global _proxy_cache, _proxy_cache_time
+    now = time.time()
+    if not _proxy_cache or (now - _proxy_cache_time) > 240:
+        _proxy_cache = await fetch_proxies()
+        _proxy_cache_time = now
+    if not _proxy_cache:
+        return None
+    return random.choice(_proxy_cache)
 
 
 def build_links(token: str) -> dict:
-    """Construye los 3 links NFToken a partir del token."""
     return {
         "TV": f"https://netflix.com/tv2?nftoken={token}",
         "PC": f"https://netflix.com/?nftoken={token}",
@@ -49,10 +78,6 @@ def build_links(token: str) -> dict:
 
 
 def generate_links_sync(region: str, proxy: str | None) -> dict:
-    """
-    Flujo síncrono con SeleniumBase CDP Mode.
-    Devuelve {'ok': bool, 'links': dict, 'error': str}
-    """
     kwargs = {
         "incognito": True,
         "headless": True,
@@ -63,30 +88,25 @@ def generate_links_sync(region: str, proxy: str | None) -> dict:
 
     sb = sb_cdp.Chrome(**kwargs)
     try:
-        # 1. Navegar a la herramienta
         sb.goto(TARGET_URL)
         sb.sleep(2)
 
-        # 2. Esperar a que Cloudflare Turnstile pase (CDP Mode lo bypasea solo)
-        #    solve_captcha() es fallback por si acaso
+        # Esperar a que Turnstile pase (CDP Mode lo hace solo)
         for _ in range(15):
             if sb.is_element_present("select") or sb.is_element_present("button"):
                 break
             sb.solve_captcha()
             sb.sleep(1)
 
-        # 3. Seleccionar país
-        #    Intenta con <select> nativo primero
+        # Seleccionar país
         try:
             sb.select_option_by_text("select", region)
         except Exception:
-            # Fallback: dropdown personalizado (Radix, Headless UI, etc.)
             try:
                 sb.click("button[role='combobox'], [data-radix-collection-item]")
                 sb.sleep(0.5)
                 sb.click(f"text={region}")
             except Exception:
-                # Último fallback: JS para setear el valor si es un select
                 sb.execute_script(f"""
                     const sel = document.querySelector('select');
                     if (sel) {{
@@ -99,11 +119,9 @@ def generate_links_sync(region: str, proxy: str | None) -> dict:
                         }}
                     }}
                 """)
-
         sb.sleep(0.5)
 
-        # 4. Click en generar
-        #    Busca cualquier botón cuyo texto hable de generar/obtener link
+        # Click en generar
         clicked = False
         for text in ["Generate", "Get Link", "Get NFToken", "Create", "Obtener", "Generar"]:
             try:
@@ -113,16 +131,13 @@ def generate_links_sync(region: str, proxy: str | None) -> dict:
             except Exception:
                 continue
         if not clicked:
-            # Último recurso: el primer botón visible que no sea el del país
             sb.click("button:not([role='combobox'])")
-            clicked = True
 
-        # 5. Esperar a que aparezca un enlace con nftoken
+        # Esperar token
         token = None
         deadline = time.time() + 30
         while time.time() < deadline:
             sb.sleep(1)
-            # Buscar en hrefs
             try:
                 href = sb.get_attribute("a[href*='nftoken=']", "href", timeout=2)
                 if href:
@@ -132,7 +147,6 @@ def generate_links_sync(region: str, proxy: str | None) -> dict:
                         break
             except Exception:
                 pass
-            # Buscar en el HTML completo con regex
             html = sb.get_page_source()
             m = re.search(r"nftoken=([A-Za-z0-9_\-]+)", html)
             if m:
@@ -140,9 +154,8 @@ def generate_links_sync(region: str, proxy: str | None) -> dict:
                 break
 
         if not token:
-            # Detectar si se agotó la cuota
             page_text = sb.get_page_source().lower()
-            if "quota" in page_text or "limit" in page_text or "3 links" in page_text:
+            if any(k in page_text for k in ("quota", "limit", "3 links", "daily")):
                 return {"ok": False, "error": "QUOTA_EXCEEDED", "links": {}}
             return {"ok": False, "error": "NO_TOKEN_FOUND", "links": {}}
 
@@ -157,17 +170,16 @@ def generate_links_sync(region: str, proxy: str | None) -> dict:
             pass
 
 
-async def generate_with_retry(region: str, max_retries: int = 3) -> dict:
-    """Reintenta rotando proxy si falla o si se agota la cuota."""
+async def generate_with_retry(region: str, max_retries: int = 5) -> dict:
     last_error = "UNKNOWN"
     for attempt in range(max_retries):
-        proxy = pick_proxy()
+        proxy = await pick_proxy()
         result = await asyncio.to_thread(generate_links_sync, region, proxy)
         if result["ok"]:
             return result
         last_error = result["error"]
-        # Si no es cuota, no reintentar con proxy distinto
-        if last_error != "QUOTA_EXCEEDED":
+        # Solo reintenta con otro proxy si fue cuota o excepción de red
+        if last_error not in ("QUOTA_EXCEEDED",) and not last_error.startswith("EXCEPTION"):
             break
         await asyncio.sleep(1)
     return {"ok": False, "error": last_error, "links": {}}
@@ -192,7 +204,7 @@ async def netflix(interaction: discord.Interaction, region: str):
     if not result["ok"]:
         msg = {
             "QUOTA_EXCEEDED": "Cuota agotada en todos los proxies. Intenta más tarde.",
-            "NO_TOKEN_FOUND": "No se encontró el token en la página. Revisa los selectores.",
+            "NO_TOKEN_FOUND": "No se encontró el token. Revisa los selectores.",
         }.get(result["error"], f"Error: `{result['error']}`")
         await interaction.followup.send(msg)
         return
