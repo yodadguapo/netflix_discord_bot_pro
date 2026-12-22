@@ -1,26 +1,26 @@
 FROM python:3.11-slim
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+ENV PYTHONUNBUFFERED=1
+ENV DISPLAY=:99
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl gnupg wget \
-    libnss3 libatk1.0-0 libatk-bridge2.0-0 \
-    libgbm1 libcups2 libxkbcommon0 libxcomposite1 \
-    libxdamage1 libxfixes3 libxrandr2 libasound2 \
-    libpango-1.0-0 libcairo2 fonts-liberation \
-    && install -d /etc/apt/keyrings \
-    && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub \
-       | gpg --dearmor -o /etc/apt/keyrings/google-chrome.gpg \
-    && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" \
-       > /etc/apt/sources.list.d/google-chrome.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends google-chrome-stable \
+    wget gnupg ca-certificates fonts-liberation \
+    libasound2 libatk-bridge2.0-0 libatk1.0-0 libcups2 \
+    libdbus-1-3 libdrm2 libgbm1 libgtk-3-0 libnspr4 \
+    libnss3 libx11-xcb1 libxcomposite1 libxdamage1 \
+    libxfixes3 libxkbcommon0 libxrandr2 libxshmfence1 \
+    libpango-1.0-0 libcairo2 xvfb \
     && rm -rf /var/lib/apt/lists/*
+
+RUN wget -q -O /tmp/chrome.deb \
+    https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+    && apt-get update && apt-get install -y /tmp/chrome.deb \
+    && rm /tmp/chrome.deb
 
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY bot.py selectors.json proxies.txt ./
-CMD ["python", "bot.py"]
+
+COPY . .
+
+CMD ["xvfb-run", "--auto-servernum", "--server-args=-screen 0 1920x1080x24", "python", "bot.py"]
