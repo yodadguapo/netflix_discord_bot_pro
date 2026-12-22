@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl gnupg wget \
-    nss libnss3 libatk1.0-0 libatk-bridge2.0-0 \
+    libnss3 libatk1.0-0 libatk-bridge2.0-0 \
     libgbm1 libcups2 libxkbcommon0 libxcomposite1 \
     libxdamage1 libxfixes3 libxrandr2 libasound2 \
     libpango-1.0-0 libcairo2 fonts-liberation \

@@ -44,7 +44,7 @@ AD_HOST_PATTERNS = [
     "*googleadservices.com/*",
     "*adservice.google.com/*",
     "*adnxs.com/*",
-    "* taboola.com/*",
+    "*taboola.com/*",
     "*outbrain.com/*",
     "*scorecardresearch.com/*",
 ]
@@ -115,7 +115,7 @@ def inspect_page(region: str) -> tuple[str, dict]:
 
     browser = None
     try:
-        browser = sb_cdp.Chrome(incognito=True)
+        browser = sb_cdp.Chrome(incognito=True, headless=True)
         block_ads_best_effort(browser)
         browser.get(TARGET_URL)
         browser.sleep(3)
