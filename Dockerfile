@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libdbus-1-3 libdrm2 libgbm1 libgtk-3-0 libnspr4 \
     libnss3 libx11-xcb1 libxcomposite1 libxdamage1 \
     libxfixes3 libxkbcommon0 libxrandr2 libxshmfence1 \
-    libpango-1.0-0 libcairo2 xvfb \
+    libpango-1.0-0 libcairo2 xvfb xauth \
     && rm -rf /var/lib/apt/lists/*
 
 RUN wget -q -O /tmp/chrome.deb \
