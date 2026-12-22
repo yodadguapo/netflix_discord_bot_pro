@@ -1,260 +1,221 @@
-import asyncio
-import json
-import logging
-import os
-import re
-from datetime import datetime, timezone
-from pathlib import Path
-from urllib.parse import urlparse
-
 import discord
 from discord import app_commands
-from discord.ext import commands
+import asyncio
+import os
+import random
+import re
+import time
 from seleniumbase import sb_cdp
 
-TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
-TARGET_URL = os.getenv(
-    "TARGET_URL",
-    "https://nftools.top/tools/nftoken-link/",
-).strip()
-REQUEST_TIMEOUT = int(os.getenv("BROWSER_TIMEOUT", "35"))
-MAX_TEXT = int(os.getenv("MAX_TEXT_CHARS", "2600"))
-SELECTORS_FILE = Path(os.getenv("SELECTORS_FILE", "selectors.json"))
-REGIONS = {
-    "AR", "AU", "BR", "CA", "CH", "CL", "CO", "DE", "DK", "ES",
-    "FI", "FR", "GB", "IE", "IN", "IT", "JP", "KR", "MX", "NL",
-    "NO", "NZ", "PE", "PL", "PT", "SE", "TR", "US", "ZA",
+TOKEN = os.getenv("DISCORD_TOKEN", "TU_TOKEN_AQUI")
+PROXIES_FILE = "proxies.txt"
+TARGET_URL = "https://nftools.top/tools/nftoken-link/"
+
+# Códigos de país que acepta el dropdown de nftools
+VALID_REGIONS = {
+    "US", "GB", "CA", "AU", "DE", "FR", "ES", "IT", "MX", "AR", "CO", "CL",
+    "PE", "BR", "JP", "KR", "IN", "NL", "SE", "NO", "DK", "FI", "PL", "TR",
+    "SA", "AE", "EG", "ZA", "NG", "KE", "PH", "ID", "TH", "VN", "MY", "SG",
 }
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
-log = logging.getLogger("region-inspector")
-
 intents = discord.Intents.default()
-bot = commands.Bot(command_prefix="!", intents=intents)
-browser_lock = asyncio.Lock()
+bot = discord.Client(intents=intents)
+tree = app_commands.CommandTree(bot)
 
-# Host patterns for common ad/analytics delivery. This is best-effort network
-# request blocking, not a guarantee against every ad format.
-AD_HOST_PATTERNS = [
-    "*doubleclick.net/*",
-    "*googlesyndication.com/*",
-    "*googleadservices.com/*",
-    "*adservice.google.com/*",
-    "*adnxs.com/*",
-    "*taboola.com/*",
-    "*outbrain.com/*",
-    "*scorecardresearch.com/*",
-]
+# Lock global: un solo navegador a la vez
+pw_lock = asyncio.Lock()
 
-def validate_region(region: str) -> bool:
-    return bool(re.fullmatch(r"[A-Z]{2}", region)) and region in REGIONS
 
-def load_selectors() -> dict:
-    try:
-        data = json.loads(SELECTORS_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except FileNotFoundError:
-        return {}
-    except Exception:
-        log.exception("No se pudo leer selectors.json")
-        return {}
+def load_proxies():
+    """Lee proxies.txt. Formato: user:pass@ip:port o ip:port"""
+    if not os.path.exists(PROXIES_FILE):
+        return []
+    with open(PROXIES_FILE, "r", encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
-def safe_url(url: str) -> bool:
-    try:
-        parsed = urlparse(url)
-        return parsed.scheme in {"https", "http"} and bool(parsed.netloc)
-    except Exception:
-        return False
 
-def block_ads_best_effort(browser):
-    # SeleniumBase CDP builds expose CDP commands differently across versions.
-    # Try the supported command entry points without breaking the scrape.
-    for sender in (
-        lambda: browser.execute_cdp_cmd(
-            "Network.setBlockedURLs", {"urls": AD_HOST_PATTERNS}
-        ),
-        lambda: browser.cdp.send(
-            "Network.setBlockedURLs", {"urls": AD_HOST_PATTERNS}
-        ),
-    ):
-        try:
-            try:
-                browser.execute_cdp_cmd("Network.enable", {})
-            except Exception:
-                try:
-                    browser.cdp.send("Network.enable", {})
-                except Exception:
-                    pass
-            sender()
-            log.info("Bloqueo de anuncios CDP activado")
-            return True
-        except Exception:
-            continue
-    log.warning("Bloqueo CDP no disponible en esta versión; se continúa sin él")
-    return False
+def pick_proxy():
+    proxies = load_proxies()
+    return random.choice(proxies) if proxies else None
 
-def inspect_page(region: str) -> tuple[str, dict]:
-    """Open the configured page and collect visible, non-sensitive page text.
 
-    Optional selectors.json format:
-    {
-      "fields": {
-        "Título": "h1",
-        "Estado público": ".status"
-      }
+def build_links(token: str) -> dict:
+    """Construye los 3 links NFToken a partir del token."""
+    return {
+        "TV": f"https://netflix.com/tv2?nftoken={token}",
+        "PC": f"https://netflix.com/?nftoken={token}",
+        "Mobile": f"https://netflix.com/unsupported?nftoken={token}",
     }
 
-    Do not configure selectors that expose passwords, cookies, tokens,
-    session identifiers, payment details, or personal account data.
+
+def generate_links_sync(region: str, proxy: str | None) -> dict:
     """
-    if not safe_url(TARGET_URL):
-        raise RuntimeError("TARGET_URL debe ser una URL HTTP(S) válida.")
+    Flujo síncrono con SeleniumBase CDP Mode.
+    Devuelve {'ok': bool, 'links': dict, 'error': str}
+    """
+    kwargs = {
+        "incognito": True,
+        "headless": True,
+        "locale": random.choice(["en-US", "es-ES", "en-GB"]),
+    }
+    if proxy:
+        kwargs["proxy"] = proxy
 
-    browser = None
+    sb = sb_cdp.Chrome(**kwargs)
     try:
-        browser = sb_cdp.Chrome(incognito=True, headless=True)
-        block_ads_best_effort(browser)
-        browser.get(TARGET_URL)
-        browser.sleep(3)
+        # 1. Navegar a la herramienta
+        sb.goto(TARGET_URL)
+        sb.sleep(2)
 
-        # A region parameter is not injected into unknown page forms. The page
-        # is inspected as loaded; use only explicitly configured public selectors.
-        page_text = ""
+        # 2. Esperar a que Cloudflare Turnstile pase (CDP Mode lo bypasea solo)
+        #    solve_captcha() es fallback por si acaso
+        for _ in range(15):
+            if sb.is_element_present("select") or sb.is_element_present("button"):
+                break
+            sb.solve_captcha()
+            sb.sleep(1)
+
+        # 3. Seleccionar país
+        #    Intenta con <select> nativo primero
         try:
-            page_text = browser.get_text("body")
+            sb.select_option_by_text("select", region)
         except Exception:
+            # Fallback: dropdown personalizado (Radix, Headless UI, etc.)
             try:
-                page_text = browser.get_text("html")
+                sb.click("button[role='combobox'], [data-radix-collection-item]")
+                sb.sleep(0.5)
+                sb.click(f"text={region}")
             except Exception:
-                page_text = ""
+                # Último fallback: JS para setear el valor si es un select
+                sb.execute_script(f"""
+                    const sel = document.querySelector('select');
+                    if (sel) {{
+                        for (let o of sel.options) {{
+                            if (o.value === '{region}' || o.text.includes('{region}')) {{
+                                sel.value = o.value;
+                                sel.dispatchEvent(new Event('change', {{bubbles:true}}));
+                                break;
+                            }}
+                        }}
+                    }}
+                """)
 
-        lowered = (page_text or "").lower()
-        challenge_markers = (
-            "verify you are human",
-            "checking your browser",
-            "cloudflare",
-            "cf-turnstile",
-            "attention required",
-        )
-        if any(marker in lowered for marker in challenge_markers):
-            raise RuntimeError(
-                "La página mostró un control anti-bot/CAPTCHA. "
-                "La consulta se detuvo; no se intenta resolver ni evadir."
-            )
+        sb.sleep(0.5)
 
-        selectors = load_selectors().get("fields", {})
-        extracted = {}
-        for label, selector in selectors.items():
-            if not isinstance(label, str) or not isinstance(selector, str):
-                continue
-            if not label.strip() or not selector.strip():
-                continue
+        # 4. Click en generar
+        #    Busca cualquier botón cuyo texto hable de generar/obtener link
+        clicked = False
+        for text in ["Generate", "Get Link", "Get NFToken", "Create", "Obtener", "Generar"]:
             try:
-                value = browser.get_text(selector).strip()
+                sb.click(f"button:contains('{text}')")
+                clicked = True
+                break
             except Exception:
-                value = ""
-            if value:
-                extracted[label[:80]] = value[:500]
+                continue
+        if not clicked:
+            # Último recurso: el primer botón visible que no sea el del país
+            sb.click("button:not([role='combobox'])")
+            clicked = True
 
-        # Return a limited visible-text preview when no field selectors match.
-        cleaned = re.sub(r"\n{3,}", "\n\n", (page_text or "").strip())
-        cleaned = cleaned[:MAX_TEXT]
-        return cleaned, extracted
+        # 5. Esperar a que aparezca un enlace con nftoken
+        token = None
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            sb.sleep(1)
+            # Buscar en hrefs
+            try:
+                href = sb.get_attribute("a[href*='nftoken=']", "href", timeout=2)
+                if href:
+                    m = re.search(r"nftoken=([A-Za-z0-9_\-]+)", href)
+                    if m:
+                        token = m.group(1)
+                        break
+            except Exception:
+                pass
+            # Buscar en el HTML completo con regex
+            html = sb.get_page_source()
+            m = re.search(r"nftoken=([A-Za-z0-9_\-]+)", html)
+            if m:
+                token = m.group(1)
+                break
+
+        if not token:
+            # Detectar si se agotó la cuota
+            page_text = sb.get_page_source().lower()
+            if "quota" in page_text or "limit" in page_text or "3 links" in page_text:
+                return {"ok": False, "error": "QUOTA_EXCEEDED", "links": {}}
+            return {"ok": False, "error": "NO_TOKEN_FOUND", "links": {}}
+
+        return {"ok": True, "error": "", "links": build_links(token)}
+
+    except Exception as e:
+        return {"ok": False, "error": f"EXCEPTION: {e}", "links": {}}
     finally:
-        if browser is not None:
-            try:
-                browser.quit()
-            except Exception:
-                log.debug("Browser cleanup failed", exc_info=True)
+        try:
+            sb.quit()
+        except Exception:
+            pass
 
-async def run_inspection(region: str):
-    async with browser_lock:
-        return await asyncio.wait_for(
-            asyncio.to_thread(inspect_page, region),
-            timeout=REQUEST_TIMEOUT,
-        )
 
-@bot.event
-async def on_ready():
-    log.info("Conectado como %s", bot.user)
-    try:
-        synced = await bot.tree.sync()
-        log.info("Comandos slash sincronizados: %d", len(synced))
-    except Exception:
-        log.exception("Error sincronizando comandos")
+async def generate_with_retry(region: str, max_retries: int = 3) -> dict:
+    """Reintenta rotando proxy si falla o si se agota la cuota."""
+    last_error = "UNKNOWN"
+    for attempt in range(max_retries):
+        proxy = pick_proxy()
+        result = await asyncio.to_thread(generate_links_sync, region, proxy)
+        if result["ok"]:
+            return result
+        last_error = result["error"]
+        # Si no es cuota, no reintentar con proxy distinto
+        if last_error != "QUOTA_EXCEEDED":
+            break
+        await asyncio.sleep(1)
+    return {"ok": False, "error": last_error, "links": {}}
 
-@bot.tree.command(
-    name="netflix",
-    description="Inspecciona información visible de la página para una región",
-)
-@app_commands.describe(region="Código de región de dos letras, por ejemplo MX")
+
+@tree.command(name="netflix", description="Genera links NFToken de Netflix para una región")
+@app_commands.describe(region="Código de país: US, ES, MX, AR, etc.")
 async def netflix(interaction: discord.Interaction, region: str):
-    region = region.strip().upper()
-    await interaction.response.defer(thinking=True)
-
-    if not validate_region(region):
-        await interaction.followup.send(
-            "Región no válida. Ejemplos admitidos: MX, US, ES, BR, GB.",
+    region = region.upper().strip()
+    if region not in VALID_REGIONS:
+        await interaction.response.send_message(
+            f"Región inválida: `{region}`. Usa: {', '.join(sorted(VALID_REGIONS))}",
             ephemeral=True,
         )
         return
 
-    try:
-        page_text, fields = await run_inspection(region)
-        embed = discord.Embed(
-            title=f"Inspección de página · {region}",
-            description=(
-                "Información visible recopilada de la página configurada. "
-                "No se recopilan cookies, tokens ni credenciales."
-            ),
-            color=discord.Color.red(),
-            timestamp=datetime.now(timezone.utc),
-        )
+    await interaction.response.defer(thinking=True)
 
-        if fields:
-            for label, value in list(fields.items())[:10]:
-                embed.add_field(name=label, value=value[:1024], inline=False)
-        elif page_text:
-            embed.add_field(
-                name="Texto visible",
-                value=page_text[:1024],
-                inline=False,
-            )
-            if len(page_text) > 1024:
-                embed.add_field(
-                    name="Continuación",
-                    value=page_text[1024:2048],
-                    inline=False,
-                )
-        else:
-            embed.add_field(
-                name="Resultado",
-                value="La página no devolvió texto visible. Configura selectores públicos en selectors.json.",
-                inline=False,
-            )
+    async with pw_lock:
+        result = await generate_with_retry(region)
 
-        embed.set_footer(text="Consulta automatizada · datos visibles")
-        await interaction.followup.send(embed=embed)
+    if not result["ok"]:
+        msg = {
+            "QUOTA_EXCEEDED": "Cuota agotada en todos los proxies. Intenta más tarde.",
+            "NO_TOKEN_FOUND": "No se encontró el token en la página. Revisa los selectores.",
+        }.get(result["error"], f"Error: `{result['error']}`")
+        await interaction.followup.send(msg)
+        return
 
-    except asyncio.TimeoutError:
-        await interaction.followup.send(
-            "Tiempo de espera agotado al cargar la página.",
-            ephemeral=True,
-        )
-    except Exception as exc:
-        log.exception("Error en /netflix")
-        message = str(exc)[:900] if isinstance(exc, RuntimeError) else (
-            "No se pudo inspeccionar la página. Revisa los logs del servicio."
-        )
-        await interaction.followup.send(message, ephemeral=True)
+    links = result["links"]
+    embed = discord.Embed(
+        title=f"Netflix NFToken — {region}",
+        description="Links generados correctamente.",
+        color=0xE50914,
+    )
+    embed.add_field(name="📺 TV", value=f"```{links['TV']}```", inline=False)
+    embed.add_field(name="💻 PC", value=f"```{links['PC']}```", inline=False)
+    embed.add_field(name="📱 Mobile", value=f"```{links['Mobile']}```", inline=False)
+    embed.set_footer(text=f"Generado: {time.strftime('%Y-%m-%d %H:%M:%S')}")
 
-def main():
-    if not TOKEN:
-        raise SystemExit("Falta DISCORD_TOKEN en las variables de entorno.")
-    bot.run(TOKEN, log_handler=None)
+    await interaction.followup.send(embed=embed)
+
+
+@bot.event
+async def on_ready():
+    await tree.sync()
+    print(f"Bot listo como {bot.user}")
+
 
 if __name__ == "__main__":
-    main()
+    bot.run(TOKEN)
